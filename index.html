@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Podman v6.0.0 — Container Lifecycle Visualizer</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a0f;
+    color: #e0e0e0;
+    font-family: 'Courier New', monospace;
+    overflow-x: hidden;
+    min-height: 100vh;
+  }
+  header {
+    text-align: center;
+    padding: 20px;
+    border-bottom: 1px solid #1a1a2e;
+  }
+  header h1 {
+    font-size: 1.5em;
+    background: linear-gradient(90deg, #00d4ff, #7b2ff7);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+  header p { font-size: 0.8em; color: #666; margin-top: 5px; }
+  #controls {
+    display: flex;
+    gap: 15px;
+    padding: 10px 20px;
+    justify-content: center;
+    flex-wrap: wrap;
+    border-bottom: 1px solid #1a1a2e;
+    background: #0d0d14;
+  }
+  .control-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .control-group label { font-size: 0.7em; color: #666; }
+  button, select, input[type="range"] {
+    background: #1a1a2e;
+    color: #e0e0e0;
+    border: 1px solid #2a2a4e;
+    padding: 6px 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 0.8em;
+  }
+  button:hover { background: #2a2a4e; }
+  button.active { background: #7b2ff7; border-color: #7b2ff7; }
+  canvas {
+    display: block;
+    width: 100%;
+    background: #0a0a0f;
+  }
+  #tooltip {
+    position: fixed;
+    background: rgba(10, 10, 15, 0.95);
+    border: 1px solid #7b2ff7;
+    padding: 10px;
+    border-radius: 4px;
+    font-size: 0.8em;
+    pointer-events: none;
+    display: none;
+    z-index: 100;
+    max-width: 250px;
+  }
+  .legend {
+    display: flex;
+    gap: 15px;
+    padding: 10px 20px;
+    justify-content: center;
+    flex-wrap: wrap;
+    font-size: 0.7em;
+    border-top: 1px solid #1a1a2e;
+    background: #0d0d14;
+  }
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .legend-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Podman v6.0.0 — Container Lifecycle Visualizer</h1>
+  <p>Container Flow: Build → Image → Run → Pod → Systemd</p>
+</header>
+
+<div id="controls">
+  <div class="control-group">
+    <label>Speed</label>
+    <input type="range" id="speed" min="0.5" max="3" step="0.1" value="1">
+  </div>
+  <div class="control-group">
+    <label>Stage Filter</label>
+    <select id="stageFilter">
+      <option value="all">All Stages</option>
+      <option value="build">Build Only</option>
+      <option value="image">Image Only</option>
+      <option value="run">Run Only</option>
+      <option value="pod">Pod Only</option>
+      <option value="systemd">Systemd Only</option>
+    </select>
+  </div>
+  <div class="control-group">
+    <label>Security Events</label>
+    <button id="securityToggle">OFF</button>
+  </div>
+  <div class="control-group">
+    <label>Pod Groups</label>
+    <button id="podToggle">OFF</button>
+  </div>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<div class="legend">
+  <div class="legend-item"><div class="legend-dot" style="background:#00d4ff"></div>Build</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#7b2ff7"></div>Image</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ff6b6b"></div>Run</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ffd93d"></div>Pod</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#6bcb77"></div>Systemd</div>
+</div>
+
+<div id="tooltip"></div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const tooltip = document.getElementById('tooltip');
+
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight - 200;
+
+let time = 0;
+let speed = 1;
+let showSecurity = false;
+let showPods = false;
+let filterStage = 'all';
+
+const COLORS = {
+  build: '#00d4ff',
+  image: '#7b2ff7',
+  run: '#ff6b6b',
+  pod: '#ffd93d',
+  systemd: '#6bcb77',
+  security: '#ff0000'
+};
+
+const STAGE_NAMES = {
+  build: 'Build',
+  image: 'Image',
+  run: 'Run',
+  pod: 'Pod',
+  systemd: 'Systemd'
+};
+
+class Particle {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    const stages = ['build', 'image', 'run', 'pod', 'systemd'];
+    this.stage = stages[Math.floor(Math.random() * stages.length)];
+    this.progress = 0;
+    this.speed = (0.2 + Math.random() * 0.3) * speed;
+    this.size = 3 + Math.random() * 2;
+    this.alpha = 0.8;
+    this.x = 0;
+    this.y = 0;
+  }
+
+  update(dt) {
+    this.progress += dt * this.speed * speed;
+    if (this.progress >= 1) this.reset();
+  }
+
+  getPosition() {
+    const margin = 80;
+    const stageWidth = (canvas.width - margin * 2) / 5;
+    const centerX = canvas.width / 2;
+    const centerY = canvas.height / 2;
+    const stageIndex = ['build', 'image', 'run', 'pod', 'systemd'].indexOf(this.stage);
+    const stageX = margin + stageIndex * stageWidth + stageWidth / 2;
+    const amplitude = 100;
+    const frequency = 0.02;
+    const yBase = centerY + Math.sin(this.progress * Math.PI * 4) * amplitude * this.progress;
+    return {
+      x: stageX + Math.cos(this.progress * Math.PI * 2) * 20,
+      y: yBase
+    };
+  }
+
+  draw(ctx) {
+    const pos = this.getPosition();
+    const color = COLORS[this.stage];
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, this.size, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, this.size * 2, 0, Math.PI * 2);
+    ctx.fillStyle = color + '40';
+    ctx.fill();
+  }
+}
+
+class SecurityEvent {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.stage = ['build', 'image', 'run', 'pod', 'systemd'][Math.floor(Math.random() * 5)];
+    this.progress = Math.random();
+    this.speed = 0.01 + Math.random() * 0.02;
+    this.type = ['CVE-2024-XXXX', 'CVE-2024-YYYY', 'CVE-2024-ZZZZ'][Math.floor(Math.random() * 3)];
+  }
+
+  update(dt) {
+    this.progress += dt * this.speed;
+    if (this.progress >= 1) this.reset();
+  }
+
+  getPosition() {
+    const margin = 80;
+    const stageWidth = (canvas.width - margin * 2) / 5;
+    const stageIndex = ['build', 'image', 'run', 'pod', 'systemd'].indexOf(this.stage);
+    const x = margin + stageIndex * stageWidth + stageWidth * this.progress + stageWidth / 2;
+    const y = canvas.height * 0.2;
+    return { x, y };
+  }
+
+  draw(ctx) {
+    const pos = this.getPosition();
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, 4, 0, Math.PI * 2);
+    ctx.fillStyle = '#ff0000';
+    ctx.fill();
+
+    ctx.font = '10px monospace';
+    ctx.fillStyle = '#ff0000';
+    ctx.textAlign = 'center';
+    ctx.fillText(this.type, pos.x, pos.y - 10);
+  }
+}
+
+class PodCluster {
+  constructor() {
+    this.x = canvas.width / 2;
+    this.y = canvas.height / 2;
+    this.containers = [];
+    for (let i = 0; i < 3 + Math.floor(Math.random() * 3); i++) {
+      this.containers.push({
+        angle: (Math.PI * 2 / 6) * i,
+        radius: 30 + Math.random() * 20,
+        speed: 0.01 + Math.random() * 0.02,
+        color: COLORS.run
+      });
+    }
+  }
+
+  update(dt) {
+    this.containers.forEach(c => {
+      c.angle += c.speed * dt * speed;
+    });
+  }
+
+  draw(ctx) {
+    this.containers.forEach(c => {
+      const x = this.x + Math.cos(c.angle) * c.radius;
+      const y = this.y + Math.sin(c.angle) * c.radius;
+      ctx.beginPath();
+      ctx.arc(x, y, 3, 0, Math.PI * 2);
+      ctx.fillStyle = c.color;
+      ctx.fill();
+    });
+  }
+}
+
+const particles = [];
+for (let i = 0; i < 100; i++) {
+  particles.push(new Particle());
+}
+
+const securityEvents = [];
+for (let i = 0; i < 10; i++) {
+  securityEvents.push(new SecurityEvent());
+}
+
+const pods = [];
+for (let i = 0; i < 3; i++) {
+  const pod = new PodCluster();
+  pod.x = canvas.width * 0.25 + i * canvas.width * 0.25;
+  pod.y = canvas.height * 0.6;
+  pods.push(pod);
+}
+
+function drawStage(ctx, name, color, x, y, progress) {
+  const stageWidth = 80;
+  const stageHeight = 60;
+
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x - stageWidth/2, y - stageHeight/2, stageWidth, stageHeight);
+
+  ctx.fillStyle = color;
+  ctx.font = '12px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(STAGE_NAMES[name], x, y - stageHeight/2 - 10);
+
+  const pulse = Math.sin(time * 2) * 0.3 + 0.7;
+  ctx.globalAlpha = pulse * 0.3;
+  ctx.fillStyle = color;
+  ctx.fillRect(x - stageWidth/2, y - stageHeight/2, stageWidth, stageHeight);
+  ctx.globalAlpha = 1;
+}
+
+function drawConnection(ctx, x1, y1, x2, y2, color) {
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.strokeStyle = color + '40';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+
+function update(dt) {
+  time += dt * speed;
+
+  particles.forEach(p => {
+    if (filterStage === 'all' || p.stage === filterStage) {
+      p.update(dt);
+    }
+  });
+
+  securityEvents.forEach(e => e.update(dt));
+  pods.forEach(p => p.update(dt));
+}
+
+function draw() {
+  ctx.fillStyle = '#0a0a0f';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const stagePositions = [];
+  const stageNames = ['build', 'image', 'run', 'pod', 'systemd'];
+  const stageWidth = (canvas.width - 160) / 5;
+
+  stageNames.forEach((name, i) => {
+    const x = 80 + i * stageWidth + stageWidth / 2;
+    const y = canvas.height / 2;
+    stagePositions.push({ x, y });
+
+    if (filterStage === 'all' || filterStage === name) {
+      drawStage(ctx, name, COLORS[name], x, y, time);
+    }
+  });
+
+  for (let i = 0; i < stagePositions.length - 1; i++) {
+    const start = stagePositions[i];
+    const end = stagePositions[i + 1];
+    drawConnection(ctx, start.x + 40, start.y, end.x - 40, end.y, COLORS[stageNames[i]]);
+  }
+
+  particles.forEach(p => {
+    if (filterStage === 'all' || p.stage === filterStage) {
+      p.draw(ctx);
+    }
+  });
+
+  if (showSecurity) {
+    securityEvents.forEach(e => e.draw(ctx));
+  }
+
+  if (showPods) {
+    pods.forEach(p => p.draw(ctx));
+  }
+}
+
+function animate(timestamp) {
+  const dt = timestamp - (animate.lastTime || timestamp);
+  animate.lastTime = timestamp;
+
+  update(Math.min(dt / 1000, 0.1));
+  draw();
+
+  requestAnimationFrame(animate);
+}
+
+document.getElementById('speed').addEventListener('input', (e) => {
+  speed = parseFloat(e.target.value);
+});
+
+document.getElementById('stageFilter').addEventListener('change', (e) => {
+  filterStage = e.target.value;
+});
+
+document.getElementById('securityToggle').addEventListener('click', (e) => {
+  showSecurity = !showSecurity;
+  e.target.textContent = showSecurity ? 'ON' : 'OFF';
+  e.target.classList.toggle('active', showSecurity);
+});
+
+document.getElementById('podToggle').addEventListener('click', (e) => {
+  showPods = !showPods;
+  e.target.textContent = showPods ? 'ON' : 'OFF';
+  e.target.classList.toggle('active', showPods);
+});
+
+window.addEventListener('resize', () => {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight - 200;
+  pods.forEach((p, i) => {
+    p.x = canvas.width * 0.25 + i * canvas.width * 0.25;
+    p.y = canvas.height * 0.6;
+  });
+});
+
+animate(0);
+</script>
+</body>
+</html>
